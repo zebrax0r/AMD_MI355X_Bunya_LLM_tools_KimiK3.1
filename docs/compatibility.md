@@ -96,6 +96,22 @@ TTFT 1.17 s, median TPOT 7.39 ms.
 
 `mono-dcp8` (AGENTS 5–8) and `throughput-wide` (AGENTS 33–56) pass
 `flagcheck` but have not been served. The concurrent multi-agent soak at 16+
-sessions with real text has not been run. Neither has `LOAD_FORMAT=presharded`;
-since the cold start is I/O-bound, presharding is the lever for faster cold
-restarts.
+sessions with real text has not been run.
+
+### `LOAD_FORMAT=presharded` (tried 11 Nov 2026, does not work on this image)
+
+| Step | Result |
+|---|---|
+| Dump run (HF shards already in page cache) | 423 s to ready; dump 1.5 TB in 90 files (`TP-8-sig-572973cb…`), draft 5.6 GB |
+| Cold load from the dump (dump not in page cache; GPFS writes bypass it) | ~33 min reading (~0.8 GB/s), against ~62 min for the first-ever HF read |
+| Server start | **fails**: `--enable-amd-monokernel: … the KDA in_proj is not merged` |
+
+`PreshardedModelLoader._load_from_presharded` (sglang `de0f4918`) returns
+without calling the model's `post_load_weights()`. For K3.1 that is where the
+KDA in_proj merge, MLA `kv_b_proj` absorb, HIP MoE preparation and DSA indexer
+gate merge happen. The monokernel checks the merge and refuses to start.
+Without the monokernel, the other derivations are still skipped, so outputs
+would be unverified. Calling `post_load_weights()` again is not a safe local
+patch: the dump stores post-processed weights, so some steps could apply twice.
+The launcher now refuses `presharded` with the monokernel profiles and warns
+otherwise. Log: `logs/kimik31-server-20261111-presharded-cold-monokernel-fail.log`.

@@ -99,5 +99,5 @@ budget.
 
 `WEIGHT_LOAD_THREADS` (empty = upstream's multithread default; K3.1 shards are
 ~17 GB each, so every thread holds that much host RAM), `LOAD_FORMAT`
-(`presharded` is an opt-in A/B that costs one slow load plus up to 1.5 TB),
+(`presharded` does **not** work on the pinned image: its loader skips K3.1's post-load step, so the monokernel refuses to start; the launcher stops early. See [compatibility](compatibility.md#load_formatpresharded-tried-11-nov-2026-does-not-work-on-this-image)),
 `PRESHARDED_PATH`, `PREFETCH_CHECKPOINTS`, `PREFETCH_BLOCK_SIZE_MB`.

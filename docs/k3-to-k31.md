@@ -43,7 +43,7 @@ the K3 repo was stuck (decode cost at 100k).
 | Scheduling | default | `lpm` + `--prefill-decode-interval` 16 / 8 | Prefix-aware ordering; caps how often prefill preempts decode |
 | Memory | `--mem-fraction-static 0.85` | 0.85 + `SGLANG_ROCM_RUNTIME_RESERVE_GB` 6/10 + `HSA_USERPTR_FOR_PAGED_MEM=0` + HIP allocator GC 0.95 | Leaves HBM for HIP-queue scratch; pins host pools in GTT. Upstream saw 0.87+ overflow |
 | aiter | `USE_AITER`, `K3_OPT`, `FLYDSL_FORCE`, `SITUV2_A8W4` | same four | Unchanged K3 FP4 MoE path |
-| Loader | 32 threads + presharded (local config) | upstream's `{"enable_multithread_load": true}` + prefetch | K3.1 shards are about 17 GB (K3's were 5 GB), so 32 threads would hold about 560 GB in RAM. Presharded remains available as an A/B |
+| Loader | 32 threads + presharded (local config) | upstream's `{"enable_multithread_load": true}` + prefetch | K3.1 shards are about 17 GB (K3's were 5 GB), so 32 threads would hold about 560 GB in RAM. Presharded is broken on this image (skips K3.1's post-load step; see [compatibility](compatibility.md#load_formatpresharded-tried-11-nov-2026-does-not-work-on-this-image)) |
 
 ### Bunya-specific additions in this port
 

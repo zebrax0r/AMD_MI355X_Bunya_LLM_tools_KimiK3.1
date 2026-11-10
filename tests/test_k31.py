@@ -201,7 +201,7 @@ class RecipeTests(unittest.TestCase):
         self.assertNotEqual(plan(EXTRA_ENV="bad").returncode, 0)
 
     def test_presharded_loader_config(self):
-        _, _, argv, _ = self.resolve(LOAD_FORMAT="presharded", PRESHARDED_PATH="/s/p", WEIGHT_LOAD_THREADS=8)
+        _, _, argv, _ = self.resolve(LOAD_FORMAT="presharded", PRESHARDED_PATH="/s/p", WEIGHT_LOAD_THREADS=8, AGENTS=16)
         cfg = json.loads(flagval(argv, "--model-loader-extra-config")[0])
         self.assertEqual(cfg, {"enable_multithread_load": True, "num_threads": 8,
                                "presharded_path": "/s/p", "draft_presharded_path": "/s/p/dflash"})
@@ -322,6 +322,14 @@ class MediumEffortShimTests(unittest.TestCase):
         (k31, _), err = self.run_fake("medium")
         self.assertEqual(k31, "medium")
         self.assertIn("ignoring", err)
+
+    def test_presharded_refused_with_monokernel(self):
+        r = plan(LOAD_FORMAT="presharded", AGENTS=4)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("KDA in_proj is never merged", r.stderr)
+        r = plan(LOAD_FORMAT="presharded", AGENTS=16)  # no monokernel: warn only
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("UNVERIFIED", r.stderr)
 
     def test_launcher_binds_shim(self):
         text = SERVE.read_text()

@@ -83,7 +83,7 @@ export READY_TIMEOUT="${READY_TIMEOUT:-14400}"
 
 # ── Weight loading ──────────────────────────────────────────────────────────
 export WEIGHT_LOAD_THREADS="${WEIGHT_LOAD_THREADS:-}"         # empty: upstream's multithread default
-export LOAD_FORMAT="${LOAD_FORMAT:-}"                         # presharded = opt-in A/B, +1.5 TB
+export LOAD_FORMAT="${LOAD_FORMAT:-}"                         # presharded: BROKEN on pinned image (skips K3.1 post-load)
 export PRESHARDED_PATH="${PRESHARDED_PATH:-}"
 export PREFETCH_BLOCK_SIZE_MB="${PREFETCH_BLOCK_SIZE_MB:-}"
 export PREFETCH_CHECKPOINTS="${PREFETCH_CHECKPOINTS:-1}"

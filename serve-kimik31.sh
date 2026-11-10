@@ -296,6 +296,20 @@ DCP_SIZE="$p_dcp"
 USE_MONO="$p_mono"
 USE_HICACHE="$p_hicache"
 
+# Presharded loading on this image skips the model's post_load_weights()
+# (PreshardedModelLoader._load_from_presharded never calls it). For K3.1 that is
+# where the KDA in_proj merge, MLA kv_b absorb, HIP MoE prep and indexer gate
+# merge happen. Measured 11 Nov 2026: a cold presharded load read for ~33 min,
+# then --enable-amd-monokernel refused "the KDA in_proj is not merged". Without
+# the monokernel the post-load derivations are still missing, so outputs are
+# unverified. Fail fast instead of after the load.
+if [[ "$LOAD_FORMAT" == "presharded" ]]; then
+    if [[ "$USE_MONO" == "1" ]]; then
+        die "LOAD_FORMAT=presharded cannot run with the monokernel on this image: the presharded loader skips K3.1's post_load_weights(), so the KDA in_proj is never merged and SGLang refuses to start (after a ~33 min load). Unset LOAD_FORMAT. See docs/troubleshooting.md."
+    fi
+    warn "LOAD_FORMAT=presharded skips K3.1's post_load_weights() on this image (KDA merge, MLA absorb, MoE prep). Outputs are UNVERIFIED — run toolcheck and agentstress before using it."
+fi
+
 if (( MAX_RUNNING_REQUESTS < AGENTS )); then
     warn "MAX_RUNNING_REQUESTS=$MAX_RUNNING_REQUESTS is below AGENTS=$AGENTS — extra agents will queue."
 fi
