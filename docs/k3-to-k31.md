@@ -35,15 +35,15 @@ the K3 repo was stuck (decode cost at 100k).
 | Attention | `--attention-backend triton`, `MLA_DECODE_TUNE=1` | none passed; SGLang **pins DSA prefill/decode to `triton` on ROCm** | `_KIMI_K31_DSA_BACKEND_HIP`. The K3 MLA-decode tune does not apply to DSA |
 | KV cache | auto | FP8 (forced by K3.1) | `KV_CACHE_DTYPE` accepts only empty/`fp8_e4m3` |
 | Speculative | **off**: DSpark lost on real text past ~60k | **DFLASH on** with ReplaySSM and block verification | Upstream verified every MI355X cell *with* DFLASH. See the caveat below |
-| Decode kernel | standard | **AMD monokernel** (`--enable-amd-monokernel`, `SGLANG_AMD_MONO_K31_WIDE=1`) for 1–8 agents | Persistent decode/verify kernels from `sgl-amd-mono` |
+| Decode kernel | standard | **AMD monokernel** (`--enable-amd-monokernel`) for 1–4 agents | Persistent decode/verify kernels from `sgl-amd-mono` |
 | Context parallel | DCP8 experimental only | **DCP8 (a2a)** from 5 agents | Splits the KV cache across 8 GPUs; more agents and more context per GPU |
-| KV offload | none | **HiCache** host tier (write-back) from 9 agents, **sized to the node's GTT** | Upstream ratios overflow Bunya's 1133 GiB GTT (below) |
-| CUDA graphs | decode bs 256 | decode bs = agent count; **prefill graphs** (breakable, 256…4096) | Captures exactly the shapes agent turns use |
+| KV offload | none | **HiCache** host tier (write-back) from 5 agents, **sized to the node's GTT** | Upstream ratios overflow Bunya's 1133 GiB GTT (below) |
+| CUDA graphs | decode bs 256 | decode bs = running requests (below the agent count from 5 agents); **prefill graphs** (breakable, 256…4096) | Captures exactly the shapes agent turns use |
 | KDA state pool | defaults | 150 slots (1–4 agents) or memory ratio 0.65; `extra_buffer_lazy`; decode-lock skip | Keeps agent prefixes resident |
-| Scheduling | default | `lpm` + `--prefill-decode-interval` 16 / 8 | Prefix-aware ordering; caps how often prefill preempts decode |
+| Scheduling | default | `lpm` + `--prefill-decode-interval` 16 / 32 | Prefix-aware ordering; caps how often prefill preempts decode |
 | Memory | `--mem-fraction-static 0.85` | 0.85 + `SGLANG_ROCM_RUNTIME_RESERVE_GB` 6/10 + `HSA_USERPTR_FOR_PAGED_MEM=0` + HIP allocator GC 0.95 | Leaves HBM for HIP-queue scratch; pins host pools in GTT. Upstream saw 0.87+ overflow |
 | aiter | `USE_AITER`, `K3_OPT`, `FLYDSL_FORCE`, `SITUV2_A8W4` | same four | Unchanged K3 FP4 MoE path |
-| Loader | 32 threads + presharded (local config) | upstream's `{"enable_multithread_load": true}` + prefetch | K3.1 shards are about 17 GB (K3's were 5 GB), so 32 threads would hold about 560 GB in RAM. Presharded is broken on this image (skips K3.1's post-load step; see [compatibility](compatibility.md#load_formatpresharded-tried-11-nov-2026-does-not-work-on-this-image)) |
+| Loader | 32 threads + presharded (local config) | upstream's `{"enable_multithread_load": true}` + prefetch | K3.1 shards are about 17 GB (K3's were 5 GB), so 32 threads would hold about 560 GB in RAM. Presharded works with the shim's post-load fix: cold start 37 vs ~65 min ([compatibility](compatibility.md#load_formatpresharded-works-with-the-shim-validated-9-dec-2026)) |
 
 ### Bunya-specific additions in this port
 

@@ -6,10 +6,10 @@
 
 | Component | Value | Notes |
 |---|---|---|
-| Model | `moonshotai/Kimi-K3.1-Pro` @ `d9e99b07` (5 Nov 2026) | 96 shards, 1561 GB, MXFP4 (compressed-tensors) |
+| Model | `moonshotai/Kimi-K3.1-Pro` @ `80aff651` (25 Nov 2026) | 96 shards, 1561 GB, MXFP4 (compressed-tensors). Only `encoding_k3.py` changed since `d9e99b07` (multi-part text content is merged before tokenizing) |
 | Draft | `RadixArk/Kimi-K3.1-Dflash2-Preview` @ `ea257b38` (6 Nov 2026) | 5.6 GB, `DFlash2DraftModel`, trained block 5 |
 | Image | `lmsysorg/sglang@sha256:5901db14…` (= `dev-kimi-k31-pro-mi35x`, 9 Nov 2026) | sglang `de0f4918`, aiter `5405ee00`, sgl-amd-mono `219f40b`, ROCm 10.0.0, Python 3.12 |
-| Node | bun159: ROCm 10.1.0, amdgpu 7.1.9, 8 × MI355X (287 GiB), GTT 1133 GiB, MEC fw 0x2c | |
+| Node | bun159 (Nov) and bun161 (Dec): ROCm 10.1.0, amdgpu 7.1.9, 8 × MI355X (287 GiB), GTT 1133 GiB, MEC fw 0x2c | |
 
 The image tag `dev-kimi-k31-pro-mi35x` moves. Upstream's MI355X AgentX numbers
 were measured on digest `5901db14`, which is the one pinned here.
@@ -26,17 +26,15 @@ were measured on digest `5901db14`, which is the one pinned here.
 
 Serving measurements are in [Bunya measurements](#bunya-measurements).
 
-## Upstream verification status (cookbook, Nov 2026)
+## Upstream verification status (cookbook, 10 Nov 2026 cells)
 
-| Profile | Upstream status |
+| Cell | Upstream status |
 |---|---|
-| lowlatency (TP8 + monokernel) | verified with DFLASH (AgentX c=1, c=4) |
-| mono-dcp8 | verified with DFLASH (AgentX c=8) |
-| throughput (DCP8 + HiCache) | verified with DFLASH + HiCache L2 (AgentX c=16, c=32) |
-| throughput-wide | verified with DFLASH + HiCache L2 (AgentX c=48, c=56) |
-| any profile, `SPECULATIVE=none` | in progress (not verified) |
+| Agg TP8 · monokernel, DFlash 8 (c1, c4) | verified with DFLASH. **Hangs on Bunya at block 8** (below); this repo runs block 6 |
+| Agg TP8 · DCP8 + HiCache, DFlash 6 / 5 (c8 … c56) | verified with DFLASH + HiCache L2 |
+| any cell, `SPECULATIVE=none` | not verified |
 
-Upstream's AgentX DFLASH acceptance was **simulated** at 3.399. Upstream's
+Upstream's AgentX DFLASH acceptance was **simulated** (`SGLANG_SIMULATE_ACC_LEN`, 3.25–3.68), so real accept/reject patterns were never exercised in those runs. Upstream's
 HiCache ratios assume a 1511 GiB GTT. This repo scales them for Bunya, and
 adds a TTM shim without which SGLang refuses any HiCache pool on these nodes.
 
@@ -92,26 +90,67 @@ state per rank (~862 GB total) with ratio 1.5 / mamba-host 6. `toolcheck`
 passes. Random bench at concurrency 16, n=96: **1536 output tok/s**, median
 TTFT 1.17 s, median TPOT 7.39 ms.
 
+### 9 Dec 2026: 10 Nov recipe, block A/B and hang (bun161)
+
+Same pinned image and draft, model `80aff651`, `AGENTS=4`. Real-text
+`agentstress` sessions to 160k (8 turns of 20k), alternating effort `high` and
+`low`, looped by `loop-until-hang.sh` (a hang = server log idle > 60 s):
+
+| DFLASH block | Row-sharded | Monokernel | Sessions | Hangs | Decode tok/s (mean) | TTFT (median) | Accept len |
+|---|---|---|---|---|---|---|---|
+| 8 | on | on | 4 | 3 | ~300 before hanging (288 / 303 / 316 by context band, effort low) | 1.0 s | 4.26 |
+| 8 | off | on | 1 | 1 | – | – | – |
+| 8 | on | off | 1 | 1 | – | – | – |
+| 6 | off | on | 12 | 0 | 255 | 1.20 s | 3.42 |
+| **6** | **on** | **on** | **12** | **0** | **258** | **1.10 s** | 3.46 |
+
+The hang: in the prefill of the turn after a block-8 decode, every GPU sits at
+100% utilisation (~330 W) and every scheduler waits in
+`torch.cuda.Stream.synchronize()` (`process_batch_result_prefill`), until the
+300 s watchdog kills the server. It is not the monokernel and not row-sharding.
+The v1 draft was trained at block 5, and upstream's block-8 numbers used a
+simulated acceptance. **Block 6 is the default.** Logs and stack dumps are in
+`$MODEL_CACHE_DIR/k31-debug-20261209/`; `logs/kimik31-server-20261209-b8-high-hang.log`.
+
+### Draft v2 and newer images (9 Dec 2026)
+
+| Image | Draft | Result |
+|---|---|---|
+| `lmsysorg/sglang:v1.0.0-rocm10-mi35x` (1 Dec) | v2 | cannot load v2: its corrector head needs sglang#52165 (merged 4 Dec) |
+| `rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261208` (`0e09224b`, sglang `994642fb`, aiter `09497204`) | v2, block 8, monokernel on | **fails at startup**: the bundled sgl-amd-mono expects `KimiK3MoE.next_attn_read`, which this SGLang no longer has |
+| same | v2, block 8, monokernel off | 6 sessions / 48 turns clean, accept len **4.10**, decode 214 tok/s, TTFT 1.10 s |
+
+Draft v2 at block 8 did not hang, but without the monokernel it is slower
+than block 6 with it. The next step is an image whose SGLang and
+sgl-amd-mono agree again (v2 + block 8 + monokernel).
+
 ### Not yet measured on Bunya
 
-`mono-dcp8` (AGENTS 5–8) and `throughput-wide` (AGENTS 33–56) pass
-`flagcheck` but have not been served. The concurrent multi-agent soak at 16+
+The 5–56 agent cells of the 10 Nov recipe pass `flagcheck` but have only been
+served at 16 agents (old recipe). The concurrent multi-agent soak at 16+
 sessions with real text has not been run.
 
-### `LOAD_FORMAT=presharded` (tried 11 Nov 2026, does not work on this image)
+### `LOAD_FORMAT=presharded` (works with the shim, validated 9 Dec 2026)
 
-| Step | Result |
+On 11 Nov a presharded load read the dump for ~33 min and then failed:
+`--enable-amd-monokernel: … the KDA in_proj is not merged`.
+`PreshardedModelLoader._load_from_presharded` never calls the model's
+`post_load_weights()` (still true in SGLang v1.0.0 and on main, Dec 2026). For
+K3.1 that step builds the merged decode buffers (KDA in_proj, MoE front, DSA
+indexer k-gate, MLA `w_kc`/`w_vc`, o_proj full weight), each as a view of, or
+copy derived from, parameters it does not modify. The shim
+(`K31_PRESHARDED_POSTLOAD`, set by the launcher) adds the call.
+
+Validated on bun161, pinned image, default recipe (block 6):
+
+| Check | Result |
 |---|---|
-| Dump run (HF shards already in page cache) | 423 s to ready; dump 1.5 TB in 90 files (`TP-8-sig-572973cb…`), draft 5.6 GB |
-| Cold load from the dump (dump not in page cache; GPFS writes bypass it) | ~33 min reading (~0.8 GB/s), against ~62 min for the first-ever HF read |
-| Server start | **fails**: `--enable-amd-monokernel: … the KDA in_proj is not merged` |
+| Dump run (normal load + write) | 428 s to ready; 1.5 TB |
+| Tensor fingerprints, normal load vs presharded reload (`tools/fpdiff.py`) | target: **3,546 / 3,546 tensors identical on all 8 ranks**, private merged buffers included. Draft: identical values; `w_kc`/`w_vc` of its 5 layers come back contiguous instead of transposed views (layout only) |
+| `toolcheck`, 6-session real-text soak | pass; 48 turns, no hang, no bad turn; decode 263 tok/s, TTFT 1.10 s, accept 3.58 (normal load: 258, 1.10 s, 3.46) |
+| Cold start (dump not in page cache) | **2243 s** (cold start from the HF checkpoint on the same node: ~65 min) |
+| Warm restart | **183 s**, weights 72 s (HF checkpoint: 239–333 s) |
 
-`PreshardedModelLoader._load_from_presharded` (sglang `de0f4918`) returns
-without calling the model's `post_load_weights()`. For K3.1 that is where the
-KDA in_proj merge, MLA `kv_b_proj` absorb, HIP MoE preparation and DSA indexer
-gate merge happen. The monokernel checks the merge and refuses to start.
-Without the monokernel, the other derivations are still skipped, so outputs
-would be unverified. Calling `post_load_weights()` again is not a safe local
-patch: the dump stores post-processed weights, so some steps could apply twice.
-The launcher now refuses `presharded` with the monokernel profiles and warns
-otherwise. Log: `logs/kimik31-server-20261111-presharded-cold-monokernel-fail.log`.
+The dump is keyed by TP/EP/quantization and model structure
+(`TP-8-sig-<hash>`); a change there writes a new dump on the next start.
+Different images need their own dump.
