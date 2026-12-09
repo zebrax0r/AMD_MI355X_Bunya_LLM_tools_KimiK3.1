@@ -38,15 +38,17 @@ cp -n kimik31-env.example kimik31.env && chmod 600 kimik31.env   # set MODEL_CAC
 ## Recipes
 
 Choose the recipe by **how many agent sessions you will run at once**
-(`AGENTS`, default 4). Every row is an upstream-verified MI355X cell, with DFLASH
-speculative decoding on.
+(`AGENTS`, default 4). The values are upstream's MI355X AgentX cells of 10 Nov
+2026, with DFLASH speculative decoding on and row-sharded prefill.
 
 | `AGENTS` | Profile | Layout | Key levers |
 |---|---|---|---|
 | 1–4 | `lowlatency` | TP8 | AMD decode **monokernel**, DFLASH block 6, 150 KDA state slots |
-| 5–8 | `mono-dcp8` | TP8·DCP8 | monokernel + decode context parallel |
-| 9–32 | `throughput` | TP8·DCP8 | **HiCache** host tier (sized to Bunya's GTT), DFLASH block 6 |
-| 33–56 | `throughput-wide` | TP8·DCP8 | HiCache, 32k prefill chunks, DFLASH block 5, row-sharded prefill |
+| 5–56 | `throughput` | TP8·DCP8 | **HiCache** host tier (sized to Bunya's GTT), running requests sized below the agent count, DFLASH block 6 (≤8 agents) or 5, 32k prefill chunks from 33 agents |
+
+Upstream runs DFLASH block 8 at 1–4 agents. On Bunya that hung the server in 4
+of 5 real-text sessions, so the launcher uses block 6, which ran 24 sessions
+clean ([troubleshooting](docs/troubleshooting.md)).
 
 `./serve-kimik31.sh plan` prints the exact environment and argv without
 touching a GPU. See [configuration](docs/configuration.md) for overrides.

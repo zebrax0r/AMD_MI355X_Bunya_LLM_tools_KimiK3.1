@@ -17,7 +17,7 @@ export HF_TOKEN_FILE="${HF_TOKEN_FILE:-}"
 
 # ── Model, draft and image pins ─────────────────────────────────────────────
 export MODEL_ID="${MODEL_ID:-moonshotai/Kimi-K3.1-Pro}"
-export MODEL_REVISION="${MODEL_REVISION:-d9e99b0792a5e93b78ea9bea62a68167e36ddd9e}"
+export MODEL_REVISION="${MODEL_REVISION:-80aff651e9b2d2f5b9f70f92a0a7a77054418e16}"
 export SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-kimi-k3.1-pro}"
 export SGLANG_IMAGE="${SGLANG_IMAGE:-docker://lmsysorg/sglang@sha256:5901db1401ad7b8bc62ac67175f6f013b1b868e2a2dab063ee8848e7290fa9a7}"
 export SIF_PATH="${SIF_PATH:-}"                       # default $MODEL_CACHE_DIR/kimik31-mi355x.sif
@@ -83,8 +83,9 @@ export READY_TIMEOUT="${READY_TIMEOUT:-14400}"
 
 # ── Weight loading ──────────────────────────────────────────────────────────
 export WEIGHT_LOAD_THREADS="${WEIGHT_LOAD_THREADS:-}"         # empty: upstream's multithread default
-export LOAD_FORMAT="${LOAD_FORMAT:-}"                         # presharded: BROKEN on pinned image (skips K3.1 post-load)
+export LOAD_FORMAT="${LOAD_FORMAT:-}"                         # presharded: first start dumps ~1.5 TB, later starts read per-rank slices
 export PRESHARDED_PATH="${PRESHARDED_PATH:-}"
+export FINGERPRINT_DIR="${FINGERPRINT_DIR:-}"                    # diagnostic: per-rank tensor fingerprint after load
 export PREFETCH_BLOCK_SIZE_MB="${PREFETCH_BLOCK_SIZE_MB:-}"
 export PREFETCH_CHECKPOINTS="${PREFETCH_CHECKPOINTS:-1}"
 

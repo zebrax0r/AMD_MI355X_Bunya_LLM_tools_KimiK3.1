@@ -98,45 +98,54 @@ class RecipeTests(unittest.TestCase):
             self.assertEqual(env[k], "1", k)
         self.assertEqual(env["HSA_USERPTR_FOR_PAGED_MEM"], "0")
         self.assertEqual(env["SGLANG_SET_CPU_AFFINITY"], "0")
+        for k in ("SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT", "SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM"):
+            self.assertEqual(env[k], "1", k)
+        self.assertEqual(env["SGLANG_TIMEOUT_KEEP_ALIVE"], "900")
 
     def test_single_agent_is_agentx_c1_point(self):
         _, _, argv, _ = self.resolve(AGENTS=1)
         self.assertEqual(flagval(argv, "--max-running-requests"), ["1"])
-        self.assertEqual(flagval(argv, "--max-mamba-cache-size"), ["60"])
-        self.assertNotIn("--prefill-decode-interval", argv)
-
-    def test_mono_dcp8(self):
-        s, env, argv, _ = self.resolve(AGENTS=8)
-        self.assertIn("profile=mono-dcp8", s)
-        self.assertEqual(flagval(argv, "--dcp-size"), ["8"])
-        self.assertEqual(flagval(argv, "--dcp-comm-backend"), ["a2a"])
-        self.assertEqual(flagval(argv, "--mamba-full-memory-ratio"), ["0.65"])
-        self.assertIn("--enable-amd-monokernel", argv)
-        self.assertEqual(env["SGLANG_ROCM_RUNTIME_RESERVE_GB"], "10")
+        self.assertEqual(flagval(argv, "--cuda-graph-max-bs-decode"), ["4"])
+        self.assertEqual(flagval(argv, "--max-mamba-cache-size"), ["150"])
+        self.assertEqual(flagval(argv, "--prefill-decode-interval"), ["16"])
 
     def test_throughput_has_hicache_and_no_monokernel(self):
-        s, env, argv, hc = self.resolve(AGENTS=32)
+        s, env, argv, hc = self.resolve(AGENTS=8)
         self.assertIn("profile=throughput ", s + " ")
         self.assertNotIn("--enable-amd-monokernel", argv)
         self.assertNotIn("SGLANG_AMD_MONO_K31_WIDE", env)
         self.assertIn("--enable-hierarchical-cache", argv)
         self.assertEqual(flagval(argv, "--hicache-write-policy"), ["write_back"])
-        self.assertEqual(flagval(argv, "--max-running-requests"), ["32"])
+        self.assertEqual(flagval(argv, "--dcp-size"), ["8"])
+        self.assertEqual(flagval(argv, "--dcp-comm-backend"), ["a2a"])
+        self.assertEqual(flagval(argv, "--mamba-full-memory-ratio"), ["0.65"])
+        self.assertEqual(flagval(argv, "--prefill-decode-interval"), ["32"])
+        self.assertEqual(env["SGLANG_ROCM_RUNTIME_RESERVE_GB"], "10")
         self.assertEqual(env["RUSTUP_TOOLCHAIN"], "stable")
         self.assertIn("SGLANG_HICACHE_MAMBA_HOST_RATIO", env)
         self.assertTrue(hc)
 
-    def test_throughput_wide_shape(self):
-        s, env, argv, _ = self.resolve(AGENTS=48)
-        self.assertIn("profile=throughput-wide", s)
-        self.assertEqual(flagval(argv, "--chunked-prefill-size"), ["32768"])
-        self.assertEqual(flagval(argv, "--prefill-decode-interval"), ["8"])
-        self.assertEqual(flagval(argv, "--speculative-dflash-block-size"), ["5"])
-        for k in ("SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT", "SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM",
-                  "SGLANG_OPT_DFLASH_RING_LOCS_FUSED"):
-            self.assertEqual(env[k], "1")
-        _, _, argv56, _ = self.resolve(AGENTS=56)
-        self.assertEqual(flagval(argv56, "--max-running-requests"), ["64"])
+    def test_throughput_sizes_follow_inferencex_4928(self):
+        # agents -> (max running = decode graph bs, draft tokens, chunk)
+        cells = {5: (6, 6, 16384), 8: (6, 6, 16384), 16: (8, 5, 16384), 24: (13, 5, 16384),
+                 32: (20, 5, 16384), 40: (48, 5, 32768), 48: (48, 5, 32768), 56: (56, 5, 32768)}
+        for agents, (run, block, chunk) in cells.items():
+            with self.subTest(agents=agents):
+                r = plan(AGENTS=agents)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("will queue", r.stderr)
+                _, env, argv, _ = parse_plan(r.stdout)
+                self.assertEqual(flagval(argv, "--max-running-requests"), [str(run)])
+                self.assertEqual(flagval(argv, "--cuda-graph-max-bs-decode"), [str(run)])
+                self.assertEqual(flagval(argv, "--speculative-dflash-block-size"), [str(block)])
+                self.assertEqual(flagval(argv, "--chunked-prefill-size"), [str(chunk)])
+                self.assertNotIn("SGLANG_OPT_DFLASH_RING_LOCS_FUSED", env)
+
+    def test_retired_profiles_rejected(self):
+        for prof in ("mono-dcp8", "throughput-wide"):
+            r = plan(PROFILE=prof)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("retired", r.stderr)
 
     def test_hicache_scaled_to_bunya_gtt_not_cookbook(self):
         # Upstream's 2.5 / 10 pins ~1.4 TB: over Bunya's 1133 GiB GTT. Must scale down.
@@ -323,19 +332,97 @@ class MediumEffortShimTests(unittest.TestCase):
         self.assertEqual(k31, "medium")
         self.assertIn("ignoring", err)
 
-    def test_presharded_refused_with_monokernel(self):
-        r = plan(LOAD_FORMAT="presharded", AGENTS=4)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("KDA in_proj is never merged", r.stderr)
-        r = plan(LOAD_FORMAT="presharded", AGENTS=16)  # no monokernel: warn only
+    def test_presharded_allowed_with_monokernel(self):
+        r = plan(LOAD_FORMAT="presharded", PRESHARDED_PATH="/s/p", AGENTS=4)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("UNVERIFIED", r.stderr)
+        self.assertIn("--enable-amd-monokernel", r.stdout)
+        text = SERVE.read_text()
+        self.assertIn("shim_env+=(--env K31_PRESHARDED_POSTLOAD=1)", text)
 
     def test_launcher_binds_shim(self):
         text = SERVE.read_text()
         self.assertIn('MEDIUM_EFFORT="${MEDIUM_EFFORT:-auto}"', text)
         self.assertIn('--env PYTHONPATH=/opt/k31-shims', text)
+        self.assertIn('K31_FINGERPRINT_DIR', text)
         self.assertIn('${effort_args[@]+"${effort_args[@]}"}', text)
+
+
+class ShimPatchTests(unittest.TestCase):
+    """Fake sglang modules: each opt-in patch applies on import, and only when asked."""
+
+    def run_fake(self, files, code, env):
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel, text in files.items():
+                path = Path(tmp, rel)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+                for d in path.parents:
+                    if d == Path(tmp):
+                        break
+                    (d / "__init__.py").touch()
+            full = {"PATH": os.environ.get("PATH", os.defpath),
+                    "PYTHONPATH": f"{ROOT / 'shims'}{os.pathsep}{tmp}", **env}
+            r = subprocess.run([sys.executable, "-c", code], env=full, cwd=tmp,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip(), r.stderr
+
+    LOADER = {"sglang/srt/model_loader/loader.py":
+              "class PreshardedModelLoader:\n"
+              "    def _load_from_presharded(self, model):\n        return model\n"}
+    LOAD_CODE = ("from sglang.srt.model_loader.loader import PreshardedModelLoader as L\n"
+                 "class M:\n    n = 0\n    def post_load_weights(self): M.n += 1\n"
+                 "m = L()._load_from_presharded(M()); print(M.n)")
+
+    def test_presharded_postload_runs_post_load_weights(self):
+        out, err = self.run_fake(self.LOADER, self.LOAD_CODE, {"K31_PRESHARDED_POSTLOAD": "1"})
+        self.assertEqual(out, "1")
+        self.assertIn("post_load_weights()", err)
+
+    def test_presharded_postload_off_by_default(self):
+        out, _ = self.run_fake(self.LOADER, self.LOAD_CODE, {})
+        self.assertEqual(out, "0")
+
+    def test_medium_remap_in_relocated_table(self):
+        files = {"sglang/srt/entrypoints/openai/serving_kimi_k3.py":
+                 "_KIMI_K3_LEVEL_BY_TIER = {'medium': 'high'}\n"
+                 "_KIMI_K31_LEVEL_BY_TIER = {**_KIMI_K3_LEVEL_BY_TIER, 'medium': 'medium'}\n",
+                 "sglang/srt/entrypoints/openai/serving_chat.py": "X = 1\n"}
+        code = ("import sglang.srt.entrypoints.openai.serving_chat\n"
+                "import sglang.srt.entrypoints.openai.serving_kimi_k3 as m\n"
+                "print(m._KIMI_K31_LEVEL_BY_TIER['medium'])")
+        out, err = self.run_fake(files, code, {"K31_MEDIUM_EFFORT": "high"})
+        self.assertEqual(out, "high")
+        self.assertNotIn("NOT applied", err)
+
+
+class SecretsTests(unittest.TestCase):
+    """No tracked file may carry a credential. SGLang prints server_args (API key
+    included) into its log, and a raw log copied into logs/ leaked the key once."""
+
+    PATTERNS = [
+        re.compile(r"'(?:admin_)?api_key'\s*:\s*'(?!<redacted>)[^']+'"),
+        re.compile(r"--(?:admin-)?api-key[ =](?!<redacted>|sk-\.\.\.|\"\$|\$|<key>|K\])\S{12,}"),
+        re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
+        re.compile(r"\b(?:ghp|gho|ghs)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"),
+        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ]
+
+    def test_no_credentials_in_tracked_files(self):
+        r = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True)
+        if r.returncode != 0:
+            self.skipTest("not a git checkout")
+        hits = []
+        for rel in filter(None, r.stdout.split("\0")):
+            path = ROOT / rel
+            if not path.is_file():
+                continue
+            text = path.read_bytes().decode("utf-8", "replace")
+            for pat in self.PATTERNS:
+                m = pat.search(text)
+                if m:
+                    hits.append(f"{rel}: {m.group(0)[:40]}...")
+        self.assertEqual(hits, [], "credentials in tracked files (use ./serve-kimik31.sh savelog)")
 
 
 class SyntaxAndDocsTests(unittest.TestCase):

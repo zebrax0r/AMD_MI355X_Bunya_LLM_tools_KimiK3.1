@@ -45,6 +45,11 @@
 
 set -euo pipefail
 
+# The whole script is one { ... } block, so bash parses it completely before
+# running any of it: editing this file while a server is starting (bash otherwise
+# reads a script lazily from disk) cannot derail the running launcher.
+{
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 MODE="serve"
@@ -73,12 +78,13 @@ fi
 
 # ── Pins ────────────────────────────────────────────────────────────────────
 #
-# moonshotai/Kimi-K3.1-Pro, released 4 Nov 2026. d9e99b07 (5 Nov, "Update
-# encoding_k3.py") is the tip as of 10 Nov 2026 and what this repo was built
-# against. Like K3, the repo keeps moving after release; an unpinned MODEL_ID
+# moonshotai/Kimi-K3.1-Pro, released 4 Nov 2026. 80aff651 (25 Nov, "Merge plain-text
+# content parts in encoding_k3.py") is the tip as of 9 Dec 2026; it changes only the
+# tokenizer helper (weights identical to d9e99b07, the 10 Nov build).
+# Like K3, the repo keeps moving after release; an unpinned MODEL_ID
 # makes the next `download` silently take main into a 1.5 TB cache.
 MODEL_ID="${MODEL_ID:-moonshotai/Kimi-K3.1-Pro}"
-MODEL_REVISION="${MODEL_REVISION:-d9e99b0792a5e93b78ea9bea62a68167e36ddd9e}"
+MODEL_REVISION="${MODEL_REVISION:-80aff651e9b2d2f5b9f70f92a0a7a77054418e16}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-kimi-k3.1-pro}"
 
 # lmsysorg/sglang:dev-kimi-k31-pro-mi35x is a MOVING day-0 tag (ROCm 10, built
@@ -113,6 +119,7 @@ TTM_SHIM="${TTM_SHIM:-auto}"
 # knows low/high/max (HTTP 500). auto = remap to high unless the checkpoint
 # accepts medium. low | high | max | off.
 MEDIUM_EFFORT="${MEDIUM_EFFORT:-auto}"
+ROW_SHARDED="${ROW_SHARDED:-1}"
 
 # ── Engine knobs: EMPTY = the profile's value from the verified recipe ──────
 CONTEXT_LEN="${CONTEXT_LEN:-}"
@@ -149,6 +156,7 @@ SIF_PATH="${SIF_PATH:-}"
 WEIGHT_LOAD_THREADS="${WEIGHT_LOAD_THREADS:-}"
 LOAD_FORMAT="${LOAD_FORMAT:-}"
 PRESHARDED_PATH="${PRESHARDED_PATH:-}"
+FINGERPRINT_DIR="${FINGERPRINT_DIR:-}"
 PREFETCH_BLOCK_SIZE_MB="${PREFETCH_BLOCK_SIZE_MB:-}"
 PREFETCH_CHECKPOINTS="${PREFETCH_CHECKPOINTS:-1}"
 LOADER_CFG=""
@@ -219,44 +227,55 @@ fi
 
 if [[ "$PROFILE" == "auto" ]]; then
     if   (( AGENTS <= 4 ));  then PROFILE=lowlatency
-    elif (( AGENTS <= 8 ));  then PROFILE=mono-dcp8
-    elif (( AGENTS <= 32 )); then PROFILE=throughput
-    elif (( AGENTS <= 56 )); then PROFILE=throughput-wide
+    elif (( AGENTS <= 56 )); then PROFILE=throughput
     else die "AGENTS=$AGENTS: upstream's single-node MI355X recipe is verified to 56 agents.
   Past that the cookbook runs a 1P1D (prefill + decode on two nodes, Mooncake over
   RDMA), which this single-node launcher does not do. Set AGENTS<=56."
     fi
 fi
-
-# Every value below is transcribed from the cookbook's MI355X cells (Deploy panel
-# + AgentX launches of 2026-11-02..04). Empty user knobs take these.
-R_ENV=()
 case "$PROFILE" in
-    lowlatency)
+    mono-dcp8|throughput-wide)
+        die "PROFILE=$PROFILE was retired with the 10 Nov 2026 recipe (InferenceX #4928): 5-56 agents all run
+  PROFILE=throughput (TP8 · DCP8 + HiCache), sized by AGENTS. Use PROFILE=auto." ;;
+    lowlatency|throughput) ;;
+    *) die "PROFILE must be auto, lowlatency or throughput (got '$PROFILE')." ;;
+esac
+
+# Every value below is transcribed from the cookbook's MI355X AgentX cells as of
+# 10 Nov 2026 (docs/src/snippets/agentx/moonshotai/kimi-k3.1-pro-mi355x.jsx =
+# SemiAnalysisAI/InferenceX#4928, measured on image sha256:5901db14), which
+# replaced the 2-4 Nov cells this launcher first used. Empty user knobs take these.
+R_ENV=(SGLANG_TIMEOUT_KEEP_ALIVE=900)   # image default 5 s drops idle agent connections
+# Row-sharded MoE front + residual stream in prefill: on in every 10 Nov cell, off
+# by default in the image. ROW_SHARDED=0 turns both off (A/B / hang triage).
+case "$ROW_SHARDED" in
+    1) R_ENV+=(SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT=1 SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM=1) ;;
+    0) ;;
+    *) die "ROW_SHARDED must be 1 or 0 (got '$ROW_SHARDED')." ;;
+esac
+case "$PROFILE" in
+    lowlatency)   # "Agg TP8 · monokernel" (c1, c4). Upstream runs DFlash 8; on
+        # Bunya (pinned image, 9 Dec 2026) block 8 hung the server in 4 of 5
+        # real-text sessions: every rank spins at 100% GPU in a prefill, the
+        # watchdog kills it after 300 s. Block 6 ran 24 sessions / 192 turns clean
+        # (row-sharded on and off). Block 8 is ~15% faster when it survives;
+        # opt in with DFLASH_BLOCK_SIZE=8 only to test a fixed image.
         p_dcp=1; p_mono=1; p_hicache=off; p_reserve=6; p_block=6
         p_chunk=16384; p_mfmr=""; p_radix=extra_buffer_lazy
-        if (( AGENTS <= 1 )); then
-            p_maxrun=1; p_mamba_cache=60; p_pdi=""      # AgentX c=1 point
-        else
-            p_maxrun=4; p_mamba_cache=150; p_pdi=16     # Deploy cell / AgentX c=4
-        fi ;;
-    mono-dcp8)
-        p_dcp=8; p_mono=1; p_hicache=off; p_reserve=10; p_block=6
-        p_chunk=16384; p_mfmr=0.65; p_radix=extra_buffer_lazy
-        p_maxrun=8; p_mamba_cache=""; p_pdi=16 ;;       # AgentX c=8 point
-    throughput)
-        p_dcp=8; p_mono=0; p_hicache=on; p_reserve=10; p_block=6
-        p_chunk=16384; p_mfmr=0.65; p_radix=extra_buffer_lazy
-        p_maxrun=$(( AGENTS < 16 ? 16 : AGENTS )); p_mamba_cache=""; p_pdi=16 ;;
-    throughput-wide)
-        p_dcp=8; p_mono=0; p_hicache=on; p_reserve=10; p_block=5
-        p_chunk=32768; p_mfmr=0.65; p_radix=extra_buffer_lazy
-        p_maxrun=$(( AGENTS > 48 ? 64 : 48 )); p_mamba_cache=""; p_pdi=8
-        # From 48 agents: MoE front + residual stream on row shards in prefill (no
-        # extra memory) and a draft block's ring locations in one launch.
-        R_ENV+=(SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT=1
-                SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM=1
-                SGLANG_OPT_DFLASH_RING_LOCS_FUSED=1) ;;
+        p_mamba_cache=150; p_pdi=16; p_cgbs=4
+        p_maxrun=$(( AGENTS <= 1 ? 1 : 4 )) ;;
+    throughput)   # "Agg TP8·DCP8" + HiCache L2 (c8..c56). Fewer running requests
+                  # than agents below 48: agents spend part of each turn in tools.
+        p_dcp=8; p_mono=0; p_hicache=on; p_reserve=10
+        p_mfmr=0.65; p_radix=extra_buffer_lazy; p_mamba_cache=""; p_pdi=32
+        if   (( AGENTS <= 8 ));  then p_maxrun=6;  p_block=6; p_chunk=16384
+        elif (( AGENTS <= 16 )); then p_maxrun=8;  p_block=5; p_chunk=16384
+        elif (( AGENTS <= 24 )); then p_maxrun=13; p_block=5; p_chunk=16384
+        elif (( AGENTS <= 32 )); then p_maxrun=20; p_block=5; p_chunk=16384
+        elif (( AGENTS <= 48 )); then p_maxrun=48; p_block=5; p_chunk=32768
+        else                          p_maxrun=56; p_block=5; p_chunk=32768
+        fi
+        p_cgbs=$p_maxrun ;;
 esac
 
 [[ "$MONOKERNEL" == "auto" ]] || p_mono="$MONOKERNEL"
@@ -284,7 +303,7 @@ fi
 
 : "${MEM_FRACTION:=0.85}"
 : "${MAX_RUNNING_REQUESTS:=$p_maxrun}"
-: "${CUDA_GRAPH_MAX_BS_DECODE:=$MAX_RUNNING_REQUESTS}"
+: "${CUDA_GRAPH_MAX_BS_DECODE:=$p_cgbs}"
 : "${CHUNKED_PREFILL_SIZE:=$p_chunk}"
 : "${PREFILL_DECODE_INTERVAL:=$p_pdi}"
 : "${SCHEDULE_POLICY:=lpm}"
@@ -296,21 +315,15 @@ DCP_SIZE="$p_dcp"
 USE_MONO="$p_mono"
 USE_HICACHE="$p_hicache"
 
-# Presharded loading on this image skips the model's post_load_weights()
-# (PreshardedModelLoader._load_from_presharded never calls it). For K3.1 that is
-# where the KDA in_proj merge, MLA kv_b absorb, HIP MoE prep and indexer gate
-# merge happen. Measured 11 Nov 2026: a cold presharded load read for ~33 min,
-# then --enable-amd-monokernel refused "the KDA in_proj is not merged". Without
-# the monokernel the post-load derivations are still missing, so outputs are
-# unverified. Fail fast instead of after the load.
-if [[ "$LOAD_FORMAT" == "presharded" ]]; then
-    if [[ "$USE_MONO" == "1" ]]; then
-        die "LOAD_FORMAT=presharded cannot run with the monokernel on this image: the presharded loader skips K3.1's post_load_weights(), so the KDA in_proj is never merged and SGLang refuses to start (after a ~33 min load). Unset LOAD_FORMAT. See docs/troubleshooting.md."
-    fi
-    warn "LOAD_FORMAT=presharded skips K3.1's post_load_weights() on this image (KDA merge, MLA absorb, MoE prep). Outputs are UNVERIFIED — run toolcheck and agentstress before using it."
-fi
+# LOAD_FORMAT=presharded: SGLang's PreshardedModelLoader never calls the model's
+# post_load_weights() after a presharded load (pinned image, v1.0.0 and main as
+# of Dec 2026). For K3.1 that step builds the merged decode buffers; without it
+# the monokernel refuses "the KDA in_proj is not merged" (11 Nov 2026, after a
+# 33 min load). shims/sitecustomize.py adds the call (K31_PRESHARDED_POSTLOAD,
+# set below). The first presharded start loads normally and writes the dump
+# (~1.5 TB); later starts read only each rank's slice.
 
-if (( MAX_RUNNING_REQUESTS < AGENTS )); then
+if (( MAX_RUNNING_REQUESTS < AGENTS && MAX_RUNNING_REQUESTS != p_maxrun )); then
     warn "MAX_RUNNING_REQUESTS=$MAX_RUNNING_REQUESTS is below AGENTS=$AGENTS — extra agents will queue."
 fi
 # Upstream: "--mem-fraction-static 0.87 or 0.88 overflowed GTT at startup or ran
@@ -538,6 +551,26 @@ case "$MODE" in
         ;;
     stop)
         stop_server; log "Stopped."; exit 0 ;;
+    savelog)
+        # Archive the server log into logs/ with secrets removed. SGLang prints
+        # server_args, API key included, in plain text: never cp the raw log
+        # into the repo (that leaked the key once, Nov 2026).
+        [[ -r "$LOG_FILE" ]] || die "No server log at $LOG_FILE."
+        out="$SCRIPT_DIR/logs/kimik31-server-$(date +%Y%m%d)-${LOG_TAG:-run}.log"
+        mkdir -p "$SCRIPT_DIR/logs"
+        KEY="$(resolve_key)" python3 - "$LOG_FILE" "$out" <<'PY' || die "savelog failed."
+import os, re, sys
+src, dst = sys.argv[1], sys.argv[2]
+text = open(src, "rb").read().decode("utf-8", "replace")
+key = os.environ.get("KEY", "")
+if key:
+    text = text.replace(key, "<redacted>")
+text = re.sub(r"('(?:api_key|admin_api_key|hf_token)'\s*:\s*)'[^'<][^']*'", r"\1'<redacted>'", text)
+text = re.sub(r"(--(?:api-key|admin-api-key)\s+)(?!<redacted>)\S+", r"\1<redacted>", text)
+text = re.sub(r"hf_[A-Za-z0-9]{30,}", "hf_<redacted>", text)
+open(dst, "w").write(text)
+PY
+        log "Saved redacted log: $out"; exit 0 ;;
     status)
         if server_running; then log "Server process alive (pid $(<"$PID_FILE"))."
         else log "No server process recorded (pidfile $PID_FILE)."; fi
@@ -1289,16 +1322,34 @@ if [[ "$medium_effort" == "auto" ]]; then
         medium_effort="off"
     fi
 fi
+shim_env=()
 case "$medium_effort" in
     off) log "reasoning_effort 'medium': passed through (MEDIUM_EFFORT=$MEDIUM_EFFORT)." ;;
     low|high|max)
-        [[ -f "$SCRIPT_DIR/shims/sitecustomize.py" ]] || die "shims/sitecustomize.py missing (needed for MEDIUM_EFFORT=$medium_effort; set MEDIUM_EFFORT=off to skip)."
-        effort_args=(--bind "$SCRIPT_DIR/shims":/opt/k31-shims
-                     --env PYTHONPATH=/opt/k31-shims
-                     --env K31_MEDIUM_EFFORT="$medium_effort")
+        shim_env+=(--env K31_MEDIUM_EFFORT="$medium_effort")
         log "reasoning_effort 'medium' -> '$medium_effort' (the checkpoint's tokenizer has no medium tier)." ;;
     *) die "MEDIUM_EFFORT must be auto, low, high, max or off (got '$MEDIUM_EFFORT')." ;;
 esac
+# Presharded: the shim runs K3.1's post_load_weights() after the presharded
+# load, which SGLang's loader skips (see the LOAD_FORMAT note above).
+[[ "$LOAD_FORMAT" == "presharded" ]] && shim_env+=(--env K31_PRESHARDED_POSTLOAD=1)
+# Diagnostic: per-rank fingerprint of every model tensor right after loading.
+if [[ -n "$FINGERPRINT_DIR" ]]; then
+    mkdir -p "$FINGERPRINT_DIR" || die "FINGERPRINT_DIR '$FINGERPRINT_DIR' cannot be created."
+    [[ "$FINGERPRINT_DIR" == "$MODEL_CACHE_DIR"/* ]] || shim_env+=(--bind "$FINGERPRINT_DIR":"$FINGERPRINT_DIR")
+    shim_env+=(--env K31_FINGERPRINT_DIR="$FINGERPRINT_DIR")
+    log "Tensor fingerprints -> $FINGERPRINT_DIR"
+fi
+# Diagnostic: per-process Python stack files on `kill -USR1` (hang triage).
+if [[ -n "${STACK_DIR:-}" ]]; then
+    mkdir -p "$STACK_DIR" || die "STACK_DIR '$STACK_DIR' cannot be created."
+    [[ "$STACK_DIR" == "$MODEL_CACHE_DIR"/* ]] || shim_env+=(--bind "$STACK_DIR":"$STACK_DIR")
+    shim_env+=(--env K31_STACK_DIR="$STACK_DIR")
+fi
+if (( ${#shim_env[@]} )); then
+    [[ -f "$SCRIPT_DIR/shims/sitecustomize.py" ]] || die "shims/sitecustomize.py is missing; it carries the K3.1 serving fixes."
+    effort_args=(--bind "$SCRIPT_DIR/shims":/opt/k31-shims --env PYTHONPATH=/opt/k31-shims "${shim_env[@]}")
+fi
 
 gpu_env=()
 for v in ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES; do
@@ -1474,3 +1525,5 @@ tail -f "$LOG_FILE" &
 TAIL_PID=$!
 wait "$SERVER_PID"
 kill "$TAIL_PID" 2>/dev/null || true
+exit $?
+}

@@ -12,33 +12,41 @@ no GPU and no Apptainer.
 | Variable | Default | Meaning |
 |---|---|---|
 | `AGENTS` | 4 | Concurrent agent sessions; selects the profile when `PROFILE=auto` |
-| `PROFILE` | auto | `lowlatency`, `mono-dcp8`, `throughput`, `throughput-wide` |
+| `PROFILE` | auto | `lowlatency` (1–4 agents) or `throughput` (5–56). `mono-dcp8` and `throughput-wide` were retired with the 10 Nov 2026 recipe |
 | `SPECULATIVE` | dflash | `dflash` or `none` (non-spec is not verified upstream on MI355X) |
-| `DFLASH_BLOCK_SIZE` | profile (6, or 5 wide) | Draft block (verifies block−1 tokens) |
+| `DFLASH_BLOCK_SIZE` | profile (6 at 1–8 agents, 5 from 9) | Draft block. Upstream runs 8 at 1–4 agents; **8 hangs on Bunya** (see [troubleshooting](troubleshooting.md)) |
 | `BLOCK_VERIFY` | 1 | `--speculative-use-block-verification` (sampled drafts; upstream's single-node acceptance used it) |
 | `MONOKERNEL` | auto | Forces the AMD decode monokernel on/off. It needs DFLASH with block 6 or 8 and no HiCache; `auto` turns it off otherwise |
 | `HICACHE` | auto | Forces the host KV tier on/off |
+| `ROW_SHARDED` | 1 | Row-sharded MoE front and residual stream in prefill (every 10 Nov cell). `0` turns both off |
 
 ### What each profile sets
 
-| | lowlatency (1 / 2–4) | mono-dcp8 | throughput | throughput-wide |
-|---|---|---|---|---|
-| DCP | – | 8, a2a | 8, a2a | 8, a2a |
-| monokernel | yes | yes | – | – |
-| HiCache | – | – | yes | yes |
-| `--max-running-requests` | 1 / 4 | 8 | max(16, AGENTS) | 48 / 64 (>48) |
-| `--chunked-prefill-size` | 16384 | 16384 | 16384 | 32768 |
-| `--prefill-decode-interval` | – / 16 | 16 | 16 | 8 |
-| KDA pool | `--max-mamba-cache-size` 60 / 150 | ratio 0.65 | ratio 0.65 | ratio 0.65 |
-| DFLASH block | 6 | 6 | 6 | 5 |
-| runtime reserve | 6 GB | 10 GB | 10 GB | 10 GB |
-| extra env | `SGLANG_AMD_MONO_K31_WIDE` | same | – | row-sharded prefill, fused ring locs |
+Transcribed from the cookbook's MI355X AgentX cells of 10 Nov 2026
+(SemiAnalysisAI/InferenceX#4928, measured on image `sha256:5901db14`). Below
+48 agents the throughput profile runs fewer requests than there are agents,
+since agents spend part of every turn in tools.
+
+| | lowlatency | throughput |
+|---|---|---|
+| Agents | 1 / 2–4 | 5–8 / 9–16 / 17–24 / 25–32 / 33–48 / 49–56 |
+| DCP | – | 8, a2a |
+| monokernel | yes | – |
+| HiCache | – | yes (write-back, sized to the node's GTT) |
+| `--max-running-requests` (= decode graph batch) | 1 / 4 (graph batch 4) | 6 / 8 / 13 / 20 / 48 / 56 |
+| `--chunked-prefill-size` | 16384 | 16384, 32768 from 33 agents |
+| `--prefill-decode-interval` | 16 | 32 |
+| KDA pool | `--max-mamba-cache-size 150` | ratio 0.65 |
+| DFLASH block | 6 (upstream 8; see above) | 6 at 5–8 agents, else 5 |
+| runtime reserve | 6 GB | 10 GB |
 
 Common to all profiles: `--mem-fraction-static 0.85`, `--schedule-policy lpm`,
 `extra_buffer_lazy`, breakable prefill graphs at 256–4096, DFLASH with the
 Triton draft attention, FP8 draft KV and ReplaySSM, `kimi_k3` parsers,
 `--enable-metrics`, `--stream-interval 1`, prefetch and multithreaded loading.
-The environment always includes the four aiter K3 variables,
+The environment always includes the row-sharded prefill switches (`ROW_SHARDED`),
+`SGLANG_TIMEOUT_KEEP_ALIVE=900` (the image's 5 s default drops idle agent
+connections), the four aiter K3 variables,
 `SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1`, `HSA_USERPTR_FOR_PAGED_MEM=0` and
 `PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.95`.
 
@@ -65,7 +73,7 @@ budget.
 ## Engine overrides (empty = profile value)
 
 `CONTEXT_LEN`, `MEM_FRACTION`, `MAX_RUNNING_REQUESTS`, `CUDA_GRAPH_MAX_BS_DECODE`
-(defaults to `MAX_RUNNING_REQUESTS`), `CHUNKED_PREFILL_SIZE`,
+(profile value), `CHUNKED_PREFILL_SIZE`,
 `PREFILL_DECODE_INTERVAL`, `SCHEDULE_POLICY`, `MAX_MAMBA_CACHE_SIZE`,
 `MAMBA_FULL_MEMORY_RATIO`, `MAMBA_RADIX_STRATEGY`, `ROCM_RUNTIME_RESERVE_GB`.
 
@@ -83,7 +91,7 @@ budget.
 
 | Variable | Default |
 |---|---|
-| `MODEL_ID` / `MODEL_REVISION` | `moonshotai/Kimi-K3.1-Pro` @ `d9e99b0792a5e93b78ea9bea62a68167e36ddd9e` |
+| `MODEL_ID` / `MODEL_REVISION` | `moonshotai/Kimi-K3.1-Pro` @ `80aff651e9b2d2f5b9f70f92a0a7a77054418e16` |
 | `DFLASH_MODEL` / `DFLASH_REVISION` | `RadixArk/Kimi-K3.1-Dflash2-Preview` @ `ea257b38a8ee755b65287bb8ccd0938b519ce26b` |
 | `SGLANG_IMAGE` | `docker://lmsysorg/sglang@sha256:5901db1401ad7b8bc62ac67175f6f013b1b868e2a2dab063ee8848e7290fa9a7` |
 | `SERVED_MODEL_NAME` | `kimi-k3.1-pro` |
@@ -98,6 +106,19 @@ budget.
 ## Weight loading
 
 `WEIGHT_LOAD_THREADS` (empty = upstream's multithread default; K3.1 shards are
-~17 GB each, so every thread holds that much host RAM), `LOAD_FORMAT`
-(`presharded` does **not** work on the pinned image: its loader skips K3.1's post-load step, so the monokernel refuses to start; the launcher stops early. See [compatibility](compatibility.md#load_formatpresharded-tried-11-nov-2026-does-not-work-on-this-image)),
-`PRESHARDED_PATH`, `PREFETCH_CHECKPOINTS`, `PREFETCH_BLOCK_SIZE_MB`.
+~17 GB each, so every thread holds that much host RAM), `PREFETCH_CHECKPOINTS`,
+`PREFETCH_BLOCK_SIZE_MB`.
+
+`LOAD_FORMAT=presharded` with `PRESHARDED_PATH`: the first start loads normally
+and writes a per-rank dump (~1.5 TB); later starts read only each rank's slice.
+SGLang's presharded loader skips the model's `post_load_weights()`, so the shim
+(`shims/sitecustomize.py`, `K31_PRESHARDED_POSTLOAD`) adds the call. Validate a
+dump with `FINGERPRINT_DIR` (below) before relying on it.
+
+## Diagnostics
+
+| Variable / mode | Meaning |
+|---|---|
+| `FINGERPRINT_DIR` | Each rank writes a fingerprint of every model tensor right after loading. Compare two runs with `tools/fpdiff.py <dirA> <dirB>` |
+| `STACK_DIR` | `kill -USR1 <pid>` writes that process's Python stacks to `STACK_DIR/stack-<pid>.txt` (py-spy cannot attach on Bunya). Without it the stacks go to the server log, interleaved |
+| `./serve-kimik31.sh savelog` | Copies the server log into `logs/` with the API key and tokens redacted (`LOG_TAG` names it). SGLang prints the API key in plain text; never copy the raw log into the repo |

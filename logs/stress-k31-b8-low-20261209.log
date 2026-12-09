@@ -1,0 +1,12 @@
+agentstress: model=kimi-k3.1-pro effort=low max_ctx~150000 turn~20000
+turn  1 ~ 20k  ttft   1.3s total   2.2s   266 tok 286.7 tok/s cached 0/20666  ok  reply='The deployment ticket is **574354-saffro'
+turn  2 ~ 40k  ttft   1.0s total   1.7s   206 tok 294.6 tok/s cached 20736/41272  ok  reply='The deployment ticket is **214344-amber*'
+turn  3 ~ 60k  ttft   1.0s total   1.8s   208 tok 283.8 tok/s cached 41472/62237  ok  reply='The deployment ticket is **645233-saffro'
+turn  4 ~ 80k  ttft   1.0s total   1.7s   182 tok 280.8 tok/s cached 62208/82548  ok  reply='The deployment ticket is **368973-violet'
+turn  5 ~100k  ttft   1.1s total   1.7s   210 tok 336.0 tok/s cached 82688/103107  ok  reply='The deployment ticket is **220530-cobalt'
+turn  6 ~120k  ttft   1.1s total   1.7s   171 tok 292.8 tok/s cached 103168/123946  ok  reply='The deployment ticket is **155355-violet'
+turn  7 ~140k  ttft   1.1s total   1.7s   192 tok 320.9 tok/s cached 123904/144089  ok  reply='The deployment ticket is **484192-amber*'
+turn  8 ~160k  ttft   1.1s total   1.7s   192 tok 311.8 tok/s cached 144128/164657  ok  reply='The deployment ticket is **518827-amber*'
+decode tok/s, context 0-60k: mean 288.4
+decode tok/s, context 60-120k: mean 303.2
+decode tok/s, context 120-160k: mean 316.3
