@@ -102,11 +102,29 @@ else
     tmp="$(mktemp)"
     # Strip any previously managed block, keeping everything else untouched,
     # then re-append. Appending is TOML-safe because the block is all tables.
+    # Kimi Code rewrites config.toml itself and drops comments, sentinels
+    # included, so also strip our own tables wherever they survive unmarked:
+    # TOML refuses a table defined twice ("failed to decode config.toml").
+    # Comments and blank lines that end a dropped table are held back and kept
+    # if a table we keep follows, so other tools' sentinels survive.
     awk -v s="$BEGIN_MARK" -v e="$END_MARK" '
         index($0, s) == 1 { skip = 1 }
         !skip             { print }
         index($0, e) == 1 { skip = 0 }
     ' "$CONFIG_PATH" \
+    | awk -v p='[providers.kimik31-bunya]' -v m='[models."kimik31-bunya/' '
+        /^\[/ {
+            h = $0; sub(/[ \t]*(#.*)?$/, "", h)
+            was = drop
+            drop = (h == p || index(h, m) == 1)
+            if (was && !drop) { sub(/^([ \t]*\n)+/, "", held); printf "%s", held }
+            held = ""
+        }
+        drop && /^[ \t]*(#.*)?$/ { held = held $0 "\n"; next }
+        drop { held = ""; next }
+        { print }
+        END { if (drop) printf "%s", held }
+    ' \
     | awk 'NF { last = NR } { line[NR] = $0 } END { for (i = 1; i <= last; i++) print line[i] }' \
     > "$tmp"
     # Exactly one blank line before the block, however many times this is re-run.

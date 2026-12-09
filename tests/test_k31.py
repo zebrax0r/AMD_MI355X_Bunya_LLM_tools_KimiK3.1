@@ -425,6 +425,92 @@ class SecretsTests(unittest.TestCase):
         self.assertEqual(hits, [], "credentials in tracked files (use ./serve-kimik31.sh savelog)")
 
 
+# A laptop config after Kimi Code rewrote it (sentinels and comments dropped),
+# then kimicode-setup.sh appended its block again: the shape of the 9 Dec
+# "failed to decode config.toml as toml" report.
+KIMI_REWRITTEN_CONFIG = """telemetry = false
+default_model = "kimik31-bunya/kimi-k3.1-pro"
+
+[providers.kimik3-bunya]
+type = "openai"
+base_url = "http://localhost:30000/v1"
+api_key = "REDACTED"
+
+[providers.kimik31-bunya]
+type = "openai"
+base_url = "http://localhost:30000/v1"
+api_key = "REDACTED"
+
+[models."kimik3-bunya/kimi-k3"]
+provider = "kimik3-bunya"
+model = "kimi-k3"
+max_context_size = 1048576
+
+[models."kimik31-bunya/kimi-k3.1-pro"]
+provider = "kimik31-bunya"
+model = "kimi-k3.1-pro"
+max_context_size = 1048576
+capabilities = [ "thinking", "tool_use" ]
+
+# >>> other-tool >>>
+[[hooks]]
+event = "PreToolUse"
+command = "true"
+# <<< other-tool <<<
+
+# >>> kimik31-bunya (managed by kimicode-setup.sh) >>>
+[providers.kimik31-bunya]
+type = "openai"
+base_url = "http://localhost:30000/v1"
+api_key = "REDACTED"
+
+[models."kimik31-bunya/kimi-k3.1-pro"]
+provider = "kimik31-bunya"
+model = "kimi-k3.1-pro"
+# <<< kimik31-bunya <<<
+"""
+
+
+class KimiCodeSetupTests(unittest.TestCase):
+    OURS = ("[providers.kimik31-bunya]", '[models."kimik31-bunya/kimi-k3.1-pro"]')
+
+    def run_setup(self, cfg):
+        env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(cfg.parent)}
+        subprocess.run(["bash", str(ROOT / "kimicode-setup.sh"), "--host", "localhost",
+                        "--api-key", "sk-test", "--context", "1048576", "--config", str(cfg)],
+                       env=env, check=True, capture_output=True, text=True, timeout=30)
+        return cfg.read_text()
+
+    def assert_clean(self, text):
+        lines = text.splitlines()
+        for header in self.OURS:
+            self.assertEqual(lines.count(header), 1, header)
+        for kept in ("[providers.kimik3-bunya]", '[models."kimik3-bunya/kimi-k3"]',
+                     "# >>> other-tool >>>", "# <<< other-tool <<<", "telemetry = false"):
+            self.assertIn(kept, lines)
+        self.assertEqual(lines.count("[[hooks]]"), 1)
+        self.assertNotIn("\n\n\n", text)
+        try:
+            import tomllib
+        except ImportError:
+            return
+        tomllib.loads(text)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("awk"), "bash and awk required")
+    def test_dedupes_tables_that_lost_their_sentinels(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.toml"
+            cfg.write_text(KIMI_REWRITTEN_CONFIG)
+            first = self.run_setup(cfg)
+            self.assert_clean(first)
+            self.assertIn('api_key = "sk-test"', first)
+            # A rerun is a no-op, and so is a rerun after Kimi drops comments again.
+            self.assertEqual(self.run_setup(cfg), first)
+            cfg.write_text("\n".join(l for l in first.splitlines() if not l.startswith("# >>> kimik31")
+                                     and not l.startswith("# <<< kimik31")) + "\n")
+            self.assert_clean(self.run_setup(cfg))
+
+
 class SyntaxAndDocsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("bash"), "bash required")
     def test_shell_syntax(self):
